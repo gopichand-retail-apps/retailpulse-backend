@@ -8,6 +8,7 @@ const api = createApiServer({
     process.env.RETAILPULSE_DB_PATH ?? fileURLToPath(new URL('../data/retailpulse.sqlite', import.meta.url)),
   model: loadModel(),
   profile: parseProfile(process.env.RETAILPULSE_PROFILE),
+  demoPassphrase: process.env.RETAILPULSE_DEMO_PASSPHRASE,
 });
 const port = Number(process.env.PORT ?? 5702);
 

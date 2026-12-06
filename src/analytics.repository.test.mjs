@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createAnalyticsRepository } from './analytics.repository.mjs';
 import { aggregateSales, createRange, mapMetric } from './analytics.metrics.mjs';
 import { seedSales } from './analytics.seed.mjs';
+import { UNRESTRICTED_SCOPE } from './analytics.query.mjs';
 import { loadModel } from './server.mjs';
 
 function createTestRepository(t, model = loadModel(), profile = 'demo') {
@@ -15,7 +16,12 @@ function createTestRepository(t, model = loadModel(), profile = 'demo') {
   return repository;
 }
 
-const allStores = { days: 30, storeId: null, category: null };
+const allStores = { days: 30, storeId: null, category: null, access: UNRESTRICTED_SCOPE };
+const audit = {
+  subjectId: 'owner-test',
+  scope: ['store-harbor', 'store-market', 'store-cedar', 'store-river'],
+  requestId: 'request-1',
+};
 
 test('seeded sales produce consistent dashboard metrics and daily series', (t) => {
   const repository = createTestRepository(t);
@@ -42,22 +48,22 @@ test('store filter limits the store comparison to the requested store', (t) => {
 
 test('alert edits persist enabled state and threshold', (t) => {
   const repository = createTestRepository(t);
-  const updated = repository.updateAlert('alert-revenue-drop', { threshold: -18, enabled: false });
+  const updated = repository.updateAlert('alert-revenue-drop', { threshold: -18, enabled: false }, audit);
   const alert = repository.getAlerts(allStores).find((item) => item.id === 'alert-revenue-drop');
 
   assert.equal(updated, true);
   assert.equal(alert.threshold, -18);
   assert.equal(alert.enabled, false);
-  assert.equal(repository.getActivity(1)[0].eventName, 'alert.updated');
-  assert.equal(repository.updateAlert('missing-alert', { threshold: 1, enabled: true }), false);
+  assert.equal(repository.getActivity(1, UNRESTRICTED_SCOPE)[0].eventName, 'alert.updated');
+  assert.equal(repository.updateAlert('missing-alert', { threshold: 1, enabled: true }, audit), false);
 });
 
 test('replayed ingestion keys do not insert duplicate sales records', (t) => {
   const repository = createTestRepository(t);
   const before = repository.getDashboard(allStores).metrics.revenueCents;
-  const first = repository.ingestSales('retailpulse-test-batch');
+  const first = repository.ingestSales('retailpulse-test-batch', audit);
   const after = repository.getDashboard(allStores).metrics.revenueCents;
-  const replay = repository.ingestSales('retailpulse-test-batch');
+  const replay = repository.ingestSales('retailpulse-test-batch', audit);
 
   assert.equal(first.replayed, false);
   assert.ok(first.recordsAdded > 0);
@@ -119,7 +125,7 @@ test('handles empty date ranges and unknown product/store identifiers', (t) => {
   );
   assert.deepEqual(repository.getProductBreakdown('missing-product', allStores, current), []);
   assert.equal(repository.getStore('missing-store'), null);
-  assert.equal(repository.getProduct('missing-product'), null);
+  assert.equal(repository.getProduct('missing-product', UNRESTRICTED_SCOPE), null);
 });
 
 test('returns filtered store and product breakdowns', (t) => {
@@ -175,14 +181,14 @@ test('rolls back a failed sales batch so its idempotency key can be retried', (t
   const originalProductId = model.seed.patterns[0].productId;
   model.seed.patterns[0].productId = 'missing-product';
 
-  assert.throws(() => repository.ingestSales('rollback-test-batch'), /unknown product/);
-  assert.equal(repository.getActivity(20).length, 0);
+  assert.throws(() => repository.ingestSales('rollback-test-batch', audit), /unknown product/);
+  assert.equal(repository.getActivity(20, UNRESTRICTED_SCOPE).length, 0);
 
   model.seed.patterns[0].productId = originalProductId;
-  const retry = repository.ingestSales('rollback-test-batch');
+  const retry = repository.ingestSales('rollback-test-batch', audit);
   assert.equal(retry.replayed, false);
   assert.ok(retry.recordsAdded > 0);
-  assert.equal(repository.getActivity(20)[0].eventName, 'sales.ingested');
+  assert.equal(repository.getActivity(20, UNRESTRICTED_SCOPE)[0].eventName, 'sales.ingested');
 });
 
 test('maps zero metrics and sorts unsupported product modes by revenue', (t) => {
@@ -278,7 +284,7 @@ test('a fresh install defaults to the empty profile and shows no invented number
   assert.equal(dashboard.metrics.transactions, 0);
   assert.equal(dashboard.stores.length, model.seed.stores.length);
   assert.ok(repository.getProducts(allStores, currentRanges()).every((product) => product.stockOnHand === 0));
-  assert.deepEqual(repository.getActivity(10), []);
+  assert.deepEqual(repository.getActivity(10, UNRESTRICTED_SCOPE), []);
 });
 
 test('the demo profile seeds fixture sales, stock snapshots and a recent cutoff', (t) => {
@@ -300,7 +306,7 @@ test('the demo profile seeds fixture sales, stock snapshots and a recent cutoff'
 
 test('a connected source with no sales in the filtered scope reports an accurate zero', (t) => {
   const repository = openRepository(t, { databasePath: ':memory:', profile: 'demo' });
-  const dashboard = repository.getDashboard({ days: 30, storeId: 'store-harbor', category: 'beauty' });
+  const dashboard = repository.getDashboard({ ...allStores, storeId: 'store-harbor', category: 'beauty' });
 
   assert.equal(dashboard.source.state, 'empty_period');
   assert.equal(dashboard.metrics.revenueCents, 0);
@@ -329,7 +335,7 @@ test('a connected demo install with no sales yet is awaiting its first sale unti
   assert.equal(before.connection, 'fixture');
   assert.equal(before.cutoffAt, null);
 
-  repository.ingestSales('first-committed-batch');
+  repository.ingestSales('first-committed-batch', audit);
   const after = repository.getDashboard(allStores).source;
   assert.equal(after.state, 'current');
   assert.ok(after.coverage.daysWithSales >= 1);
