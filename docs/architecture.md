@@ -67,6 +67,20 @@ The API is the data authority, but only the identity/ownership controls actually
 | [.github/workflows](../.github/workflows)                                                                                  | Configured CI; hosted outcomes require separate verification        |
 | [src/analytics.repository.test.mjs](../src/analytics.repository.test.mjs)<br>[src/server.test.mjs](../src/server.test.mjs) | Examples of existing colocated tests                                |
 
+RP-03 and RP-R2 added these owners:
+
+| Owner/path | Responsibility |
+| --- | --- |
+| [src/host-guard.mjs](../src/host-guard.mjs) | `Host` header allowlist (`421 HOST_NOT_ALLOWED`) |
+| [src/identity.mjs](../src/identity.mjs) | scrypt passphrase hashing, bounded verification, opaque session tokens and their SHA-256 digests |
+| [src/sign-in-limiter.mjs](../src/sign-in-limiter.mjs) | Process-local sign-in rate limit |
+| [src/access.repository.mjs](../src/access.repository.mjs) | `profiles`, `profile_store_grants`, `sessions` tables and the audit columns on `activity_events` |
+| [src/access.service.mjs](../src/access.service.mjs) | Sign-in, session lookup with idle/absolute expiry, revocation, role capabilities |
+| [src/session-routes.mjs](../src/session-routes.mjs) | `POST`/`DELETE /session`, `GET /me` |
+| [src/profile-admin.mjs](../src/profile-admin.mjs), [src/profile-cli.mjs](../src/profile-cli.mjs), [src/profile-create.mjs](../src/profile-create.mjs) | Profile validation, demo seeding, and the `profile:create` command |
+| [src/analytics.schema.mjs](../src/analytics.schema.mjs), [src/analytics.ingest.mjs](../src/analytics.ingest.mjs), [src/transactions.mjs](../src/transactions.mjs) | Schema creation, sample-sales ingestion and the transaction helper, split out of the repository so it stays under 500 lines |
+| [src/testkit.mjs](../src/testkit.mjs) | Test server, clock, temp database and random-passphrase helpers (synthetic only) |
+
 The source map follows the existing framework directories and test placement.
 
 ## 4. Screens, navigation, and lifecycle
@@ -362,13 +376,19 @@ The repository contract is [src/api-routes.mjs](../src/api-routes.mjs). There is
 
 All business routes are under `/api/v1`; the API returns request IDs and stable error codes.
 
-| Route                                                                  | Purpose                                           |
-| ---------------------------------------------------------------------- | ------------------------------------------------- |
-| `GET /health`, `GET /dashboard`, `GET /stores`, `GET /stores/:storeId` | Health and reporting aggregates                   |
-| `GET /products`, `GET /products/:productId`                            | Product performance and details                   |
-| `GET /alerts`, `PATCH /alerts/:alertId`                                | Read/update local thresholds                      |
-| `GET /activity`, `GET /reports/export`                                 | Activity and filtered CSV export                  |
-| `POST /sales/ingest`                                                   | Idempotent insertion of configured sales patterns |
+| Route | Access | Purpose |
+| --- | --- | --- |
+| `GET /health`, `GET /version` | public | Readiness (`profilesConfigured`) and version |
+| `POST /session` | public, rate limited | Sign in with `{ profileId, passphrase }`; returns `{ accessToken, expiresAt, idleExpiresAt, subject }` |
+| `GET /me`, `DELETE /session` | session | The signed-in subject and its capabilities; revoke the session (`204`) |
+| `GET /dashboard`, `GET /stores`, `GET /stores/:storeId` | session, scoped | Reporting aggregates for the caller's stores |
+| `GET /products`, `GET /products/:productId` | session, scoped | Product performance; stock is `null` for managers |
+| `GET /alerts` | session | Read thresholds |
+| `PATCH /alerts/:alertId` | owner | Update a local threshold |
+| `GET /activity`, `GET /reports/export` | session, scoped | Activity (scope inside the caller's grants) and filtered CSV |
+| `POST /sales/ingest` | owner | Idempotent insertion of configured sales patterns (demo profile only) |
+
+Authentication: `Authorization: Bearer <accessToken>`. Error codes added by RP-03: `AUTH_REQUIRED` (401), `SESSION_EXPIRED` (401: expired, idle or revoked), `SIGN_IN_FAILED` (401), `SIGN_IN_THROTTLED` (429 with `Retry-After`), `NO_PROFILES_CONFIGURED` (503), `INVALID_SIGN_IN` (400), `FORBIDDEN` (403). RP-R2 adds `HOST_NOT_ALLOWED` (421). A route is checked in the order authentication, role, filter scope, handler, and an unknown path is `404`.
 
 Additive changes for RP-01 (2026-11-26):
 
@@ -377,34 +397,85 @@ Additive changes for RP-01 (2026-11-26):
 - **Ingest:** `POST /sales/ingest` returns `409 SAMPLE_SALES_DISABLED` outside the demo profile. That check runs after idempotency-key validation, which still returns 400.
 - **Request IDs:** a client `X-Request-ID` matching `^[A-Za-z0-9._:-]{8,128}$` is used as the request ID, echoed in the response and logged. Anything else is replaced with a UUID. CORS allows the header.
 
-There is no authentication or resource ownership layer today. The API binds to loopback addresses for local use; it must not be exposed externally until identity and server-side authorization are implemented.
+The API binds to loopback addresses for local use. Identity and authorization are local and synthetic (section 8); do not expose it externally.
 
 ## 8. Security, privacy, and egress
 
-Current release limitation: **No authentication or authorization: keep the API loopback-only. The recorded formatting failures remain (one in this repository).** RP-03 (location-scoped access) is in design and needs a caller identity first.
+Current release limitation: sign-in, roles and location scope are enforced on the server (RP-03, 2026-12-06), but only as a **local, synthetic-data control**: loopback only, no TLS, no external identity provider, no password reset, a process-local rate limit, and an unencrypted SQLite file. Do not connect real retailer or customer records.
 
 ### Identity and authorization
 
-| Actor/profile                         | Current identity                                                                       | Read scope                             | Write scope                                      | Enforcement                                                   |
-| ------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------- |
-| Local browser viewer                  | The model displays a synthetic "Retail analyst" label; it is not an authenticated user | All locally seeded stores and products | Alert changes and configured synthetic ingestion | No authentication, role checks, or per-store ownership checks |
-| Analyst, store manager, administrator | Not implemented                                                                        | Not implemented                        | Not implemented                                  | These are blueprint personas only, not active roles           |
+Profiles are created by `npm run profile:create` (passphrase from standard input) or, in the demo profile only, seeded from `RETAILPULSE_DEMO_PASSPHRASE`. Roles are `owner` and `manager`. A manager has explicit store grants (`profile_store_grants`); an owner is unrestricted. Role and grants are read on every request, so a change or revocation takes effect immediately.
 
-CORS and loopback binding reduce accidental exposure but are not authorization.
-Every local API client currently shares the same permissions and synthetic data.
-Do not expose the service or connect retailer/customer records until identity,
-server-side role and tenant ownership, and negative cross-user tests exist.
+**Role / resource / action matrix**
 
-### Integration inventory
+| Resource and action | Anonymous | Manager | Owner |
+| --- | --- | --- | --- |
+| `GET /health`, `GET /version` | allowed | allowed | allowed |
+| `POST /session` (sign in) | allowed, rate limited | allowed | allowed |
+| `GET /me`, `DELETE /session` | 401 `AUTH_REQUIRED` | own session | own session |
+| Dashboard, stores, products, export | 401 | granted stores only | all stores |
+| A store or product outside the grants | 401 | 404, same as nonexistent | n/a |
+| Product `stockOnHand` and `sort=stock` | 401 | `null`; `400 INVALID_SORT` | visible |
+| `GET /alerts` | 401 | read | read |
+| `PATCH /alerts/:id` | 401 | 403 `FORBIDDEN` | allowed, audited |
+| `POST /sales/ingest` | 401 | 403 `FORBIDDEN` | allowed (demo profile), audited |
+| `GET /activity` | 401 | events whose scope is inside the grants | all events, including pre-RP-03 events |
+| A manager with no grants on a filtered route | n/a | 403 | n/a |
 
-| System                                   | Status         | Data boundary                                                           |
-| ---------------------------------------- | -------------- | ----------------------------------------------------------------------- |
-| Point-of-sale provider                   | Absent         | Ingestion inserts configured synthetic sales patterns only              |
-| Identity provider                        | Absent         | The browser's display name/role is content-model text, not a credential |
-| Carrier, payments, or financial provider | Absent         | No external financial or fulfillment action is performed                |
-| PortfolioOps collector                   | Not configured | API logs are written as structured JSON to local stdout                 |
+**Session flow**
 
-Keep private credentials out of public models, browser bundles, logs, URLs, and source archives. No additional runtime network destination or external service is configured. Keep logs limited to the source-defined request/trace and safe aggregate fields. Backups, retention, deletion, and real-user ownership need explicit product/operations decisions before external exposure.
+```mermaid
+sequenceDiagram
+    participant B as Browser (token in memory only)
+    participant A as API
+    participant D as SQLite
+    B->>A: POST /session {profileId, passphrase}
+    A->>A: limiter admit (5 per profile, 30 overall, per minute)
+    A->>D: read profile (unknown profiles hash a decoy)
+    A->>A: scrypt verify (N=2^15, r=8, p=1)
+    A->>D: insert session: SHA-256(token), expires +8 h, idle +30 min
+    A-->>B: 201 token (shown once), subject
+    B->>A: GET /dashboard, Authorization: Bearer token
+    A->>D: look up digest; reject if revoked, past 8 h, or idle over 30 min
+    A->>D: extend idle expiry (never past the 8 h limit)
+    A-->>B: 200 scoped data
+    B->>A: DELETE /session
+    A->>D: set revoked_at
+    A-->>B: 204, browser forgets the token
+    Note over B,A: Any 401 SESSION_EXPIRED returns the browser to sign-in; filters are kept for the same person
+```
+
+Expiry is 8 hours absolute and 30 minutes idle; each authenticated request extends the idle window, never beyond the absolute limit. A revoked session answers `SESSION_EXPIRED`. Expired sessions are retained for a day, then removed. The token is 32 random bytes (base64url); only its SHA-256 digest is stored, so the database cannot replay a session. Changing a demo profile's passphrase revokes that profile's sessions.
+
+**Passphrase hashing.** scrypt via `node:crypto`: N=2^15, r=8, p=1, 16-byte salt, 32-byte key, stored as `scrypt$N$r$p$salt$hash`. Measured 2026-12-06 on Node 24.15.0 (Windows, 16 logical CPUs, shared load, 12 runs): hash median 68 ms (65 to 78), verify median 68 ms (67 to 75). Verification accepts only a bounded cost (N 2^14 to 2^17, r at most 16, p at most 4) so a tampered record cannot demand unbounded memory. Passphrases are NFKC-normalized, 12 to 128 characters when created.
+
+**Audit.** Every export, alert change and ingest writes one `activity_events` row:
+
+| Field | Meaning |
+| --- | --- |
+| `event_name` | `report.exported`, `alert.updated` or `sales.ingested` |
+| `subject_id` | The profile that acted |
+| `scope` | JSON array of the store IDs the action covered |
+| `reporting_cutoff` | The latest committed sale inside that scope when the action happened (an export records the cutoff it printed) |
+| `request_id` | The request ID echoed to the client and in the log |
+
+An ingest replayed with the same idempotency key writes no second row. Denials (401, 403) are written to the structured log with the status and subject, not to the table. The columns are added to an existing database by a guarded `ALTER TABLE`; rows from before RP-03 have no scope and are owner-only.
+
+CORS and the Host allowlist reduce accidental exposure; they are not authorization. The Host allowlist (loopback plus `RETAILPULSE_ALLOWED_HOSTS`) refuses a foreign `Host` with `421 HOST_NOT_ALLOWED`, which blocks DNS-rebinding from a browser tab to the loopback API.
+
+### Integration inventory and egress
+
+| Destination | Status | Data boundary |
+| --- | --- | --- |
+| Point-of-sale provider | Absent | Ingestion inserts configured synthetic sales patterns only |
+| Identity provider | Absent | Profiles and sessions live in the local SQLite file |
+| Carrier, payments, or financial provider | Absent | No external financial or fulfillment action is performed |
+| PortfolioOps collector | Not configured | API logs are written as structured JSON to local stdout |
+| Any outbound HTTP, DNS or SMTP call | None | The API opens no outbound connection; tests make none |
+| Inbound | `127.0.0.1` only | Origin allowlist, Host allowlist, bearer token |
+
+Keep private credentials out of public models, browser bundles, logs, URLs, and source archives. Logs carry route, status, timing, request ID and subject ID, never payloads, passphrases or tokens. Backups, retention, deletion, and real-user ownership need explicit product and operations decisions before any external exposure.
 
 ## 9. Design, accessibility, and platform adapters
 
@@ -421,10 +492,10 @@ Configured npm scripts, from this repository with Node **24.15.0**; use `npm.cmd
 | `npm.cmd run test`         | `node --test`                                                                                                                                                                                                                                                                                                                                                                                            |
 | `npm.cmd run test:cov`     | `c8 --all --include=src/api-server.mjs --include=src/api-routes.mjs --include=src/http-utils.mjs --include=src/model.mjs --include=src/analytics.repository.mjs --include=src/analytics.metrics.mjs --include=src/analytics.query.mjs --include=src/analytics.seed.mjs --include=src/analytics.source.mjs --exclude=src/**/*.test.mjs --reporter=text --check-coverage --lines=90 --statements=90 --functions=90 --branches=90 node --test` |
 | `npm.cmd run lint`         | `eslint . --max-warnings=0`                                                                                                                                                                                                                                                                                                                                                                              |
-| `npm.cmd run format:check` | `prettier --check 'src/**/*.mjs' '.github/workflows/*.yml' 'package.json'`                                                                                                                                                                                                                                                                                                                               |
+| `npm.cmd run format:check` | `prettier --check "src/**/*.mjs" ".github/workflows/*.yml" "package.json"`                                                                                                                                                                                                                                                                                                                               |
 | `npm.cmd run check`        | `node --check src/main.mjs && node --check src/server.mjs && node --check src/api-server.mjs && node --check src/api-routes.mjs && node --check src/http-utils.mjs && node --check src/model.mjs && node --check src/analytics.repository.mjs && node --check src/analytics.metrics.mjs && node --check src/analytics.query.mjs && node --check src/analytics.seed.mjs && node --check src/analytics.source.mjs`                                  |
 
-Install with `npm.cmd ci` and retain [package-lock.json](../package-lock.json). Registry access is required for a clean dependency installation. These commands describe the configured checks; execution results are listed in section 13.
+Also `npm.cmd run profile:create -- --id <id> --name <name> --role owner|manager [--stores a,b]` (passphrase on standard input). Install with `npm.cmd ci` and retain [package-lock.json](../package-lock.json). Registry access is required for a clean dependency installation. These commands describe the configured checks; execution results are listed in section 13.
 
 The API remains loopback-only. Direct-start storage is `data/retailpulse.sqlite` relative to this repository. The adjacent `../retailpulse-frontend/public/retailpulse-model.json` file is a required seed/content input; process environment variables are read, and a .env file is not loaded automatically.
 
@@ -472,10 +543,15 @@ The two Git repositories remain separate. Each owns one maintained README and th
 | Capability                       | Acceptance                                                        | Owner/path                               | Current status                                                | Evidence                               | Risk                                                                                                                                                                                 |
 | -------------------------------- | ----------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Repository-local architecture    | Guide available in this checkout and linked from README           | docs/architecture.md; README.md          | Documented and validated                                      | File, link, and diagram checks         | Keep documentation consistent with source changes                                                                                                                                    |
-| API composition and domain state | Preserve existing workflows and failure states                    | src/analytics.metrics.mjs and source map | Implemented; application verification limits are listed below | Current source and existing app design | No authentication or authorization: keep the API loopback-only. Four formatting failures and desktop-to-320px Products overflow remain in the baseline; fresh mobile viewports pass. |
+| API composition and domain state | Preserve existing workflows and failure states                    | src/analytics.metrics.mjs and source map | Implemented; application verification limits are listed below | Current source and existing app design | Sign-in and scope are local and synthetic (section 8); keep the API loopback-only. |
 | Public deployment                | Verified identity, data durability, recovery, and hosted behavior | Existing deployment/API boundaries       | Needs separate hardening/verification                         | No new hosted evidence                 | Local checks do not establish production readiness                                                                                                                                   |
 | RP-01 source-aware states        | Awaiting first sale, accurate zero, stale/missing cutoff and coverage on screen and in the export; empty install invents nothing | src/analytics.source.mjs, analytics.query.mjs, http-utils.mjs | Implemented on `feature/rp-01-source-state-and-resize`; external sources stay disabled | analytics.source/repository/server tests | No real producer yet (RP-02); trading dates are UTC days |
-| RP-03 location scope             | A manager sees only granted locations, including CSV, activity and drilldowns | Not implemented | Design awaiting owner approval | Stage B evidence file | Needs a caller identity first |
+| RP-03 sign-in and roles | A profile signs in; sessions expire at 8 h absolute and 30 min idle and can be revoked; the token is never stored | src/identity.mjs, access.service.mjs, access.repository.mjs, session-routes.mjs | Implemented on `feature/rp-03-location-scope` | identity, access, sign-in-limiter, server tests | Local control only: no TLS, no IdP, process-local limiter |
+| RP-03 location scope | A manager sees only granted locations, including CSV, activity and drilldowns; ungranted stores are 404; stock is hidden | src/analytics.query.mjs, api-routes.mjs, analytics.repository.mjs | Implemented | scope and scope-guard tests, server tests | A missing scope fails closed (throws), but new read paths must pass `filters.access` |
+| RP-03 owner-only actions and audit | Managers get 403 on alert change and ingest; every export, alert change and ingest is audited with subject, scope, cutoff and request ID | api-routes.mjs, analytics.repository.mjs | Implemented | server and repository tests | Denials are logged, not stored |
+| RP-03 profile administration | `profile:create` takes the passphrase from stdin; the demo profile seeds only when `RETAILPULSE_DEMO_PASSPHRASE` is set | profile-admin.mjs, profile-cli.mjs | Implemented | profile-cli tests | No reset or rotation command beyond re-running with a new demo passphrase |
+| RP-R2 host allowlist | A foreign `Host` gets 421 before any route runs | src/host-guard.mjs | Implemented | host-guard and server tests | Allow extra hosts only through `RETAILPULSE_ALLOWED_HOSTS` |
+| RP-R6 file size | Repository and shell files under 500 lines | analytics.repository.mjs 387 lines | Met | `wc -l` at 2026-12-06 | `server.test.mjs` is 536 lines: one colocated test file for the whole HTTP surface, split when it next grows |
 
 ## 13. Dated verification and limitations
 
@@ -484,7 +560,7 @@ Last documentation review: **2026-11-09**. The checks below distinguish document
 - Repository-local guide, README link, source-path references, section/contents anchors, and Mermaid syntax: passed documentation validation.
 - New application tests/builds, coverage, dependency audits, browser/device accessibility/performance, hosted CI, and Vercel deployment: **not rerun for the documentation updates**.
 - Frontend production builds passed on 2026-11-09 with Node 24.15.0. Build success does not establish that all application quality gates pass.
-- Outstanding baseline limit: No authentication or authorization: keep the API loopback-only. Four formatting failures and desktop-to-320px Products overflow remain in the baseline; fresh mobile viewports pass.
+- Outstanding baseline limit (superseded 2026-12-06): the baseline had no authentication; RP-03 adds local sign-in, roles and location scope (section 8). The API stays loopback-only.
 
 **2026-11-26, branch `feature/rp-01-source-state-and-resize` (RP-01), Node 24.15.0, Windows.** These ran on a shared machine at 57–100% CPU from other workloads.
 
@@ -497,6 +573,18 @@ Last documentation review: **2026-11-09**. The checks below distinguish document
 | Format | portable Prettier check | failed, only on the recorded `src/app-version.mjs` |
 
 One earlier `node --test` run reported 33 tests and 1 failure, a whole file ending early. It did not recur in the 16 runs that followed, and its cause is unknown. Frontend browser checks against this API are recorded in the frontend guide.
+
+**2026-12-06, branch `feature/rp-03-location-scope` (RP-R1, RP-R2, RP-03, RP-R5, RP-R6), Node 24.15.0, Windows, shared machine.**
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Syntax | `npm.cmd run check` | exit 0 |
+| Lint | `npm.cmd run lint` | exit 0 |
+| Format | `npm.cmd run format:check` | exit 0 (the earlier `src/app-version.mjs` failure no longer reproduces) |
+| Tests | `npm.cmd test` | 126 tests, 126 pass, 0 fail, 0 skipped |
+| Coverage | `npm.cmd run test:cov` | exit 0; statements 99.95%, branches 97.84%, functions 99.47%, lines 99.95% (gate 90%) |
+
+Not run for this round: `npm audit` (registry access), hosted CI, any deployment. The API was exercised in a browser only through the frontend's Playwright suites (see the frontend guide).
 
 The baseline results below record earlier validation. Re-run the listed commands against the current revision before release.
 
