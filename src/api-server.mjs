@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { createAnalyticsRepository } from './analytics.repository.mjs';
 import { APP_VERSION } from './app-version.mjs';
 import { handleApiRequest } from './api-routes.mjs';
+import { createHostGuard, parseAllowedHosts } from './host-guard.mjs';
 import { loadModel } from './model.mjs';
 import { getAllowedOrigins, getTraceId, readRequestId, sendCsv, sendJson, writeLog } from './http-utils.mjs';
 
@@ -103,7 +104,13 @@ function writeRequestLog(request, context, traceId, startedAt) {
   });
 }
 
-async function handleHttpRequest({ request, response, model, repository, allowedOrigins }) {
+function refuseForeignHost(context, model) {
+  context.complete(421, {
+    error: { code: 'HOST_NOT_ALLOWED', message: model.copy.errors.hostNotAllowed, requestId: context.requestId },
+  });
+}
+
+async function handleHttpRequest({ request, response, model, repository, allowedOrigins, isHostAllowed }) {
   const startedAt = performance.now();
   const requestId = readRequestId(request.headers['x-request-id']);
   const traceId = getTraceId(request.headers.traceparent);
@@ -111,6 +118,10 @@ async function handleHttpRequest({ request, response, model, repository, allowed
   setSecurityHeaders(response, requestId, traceId);
 
   try {
+    if (!isHostAllowed(request.headers.host)) {
+      refuseForeignHost(context, model);
+      return;
+    }
     if (!applyCors({ request, response, context, model, allowedOrigins })) return;
     if (request.method === 'OPTIONS') {
       handleOptions(response, context);
@@ -126,12 +137,13 @@ async function handleHttpRequest({ request, response, model, repository, allowed
 
 export function createApiServer({ databasePath = 'data/retailpulse.sqlite', model = loadModel(), profile } = {}) {
   const allowedOrigins = getAllowedOrigins(model);
+  const isHostAllowed = createHostGuard(parseAllowedHosts(process.env.RETAILPULSE_ALLOWED_HOSTS));
   if (databasePath !== ':memory:') {
     mkdirSync(dirname(resolve(databasePath)), { recursive: true });
   }
   const repository = createAnalyticsRepository({ databasePath, model, profile });
   const server = createServer((request, response) =>
-    handleHttpRequest({ request, response, model, repository, allowedOrigins }),
+    handleHttpRequest({ request, response, model, repository, allowedOrigins, isHostAllowed }),
   );
 
   return {
