@@ -7,18 +7,19 @@
     "node": ">=22.13.0"
   },
   "scripts": {
+    "profile:create": "node src/profile-create.mjs",
     "dev": "node --watch src/main.mjs",
     "start": "node src/main.mjs",
     "test": "node --test",
-    "test:cov": "c8 --all --include=src/api-server.mjs --include=src/api-routes.mjs --include=src/http-utils.mjs --include=src/model.mjs --include=src/analytics.repository.mjs --include=src/analytics.metrics.mjs --include=src/analytics.query.mjs --include=src/analytics.seed.mjs --include=src/analytics.source.mjs --exclude=src/**/*.test.mjs --reporter=text --check-coverage --lines=90 --statements=90 --functions=90 --branches=90 node --test",
+    "test:cov": "c8 --all --include=src/api-server.mjs --include=src/api-routes.mjs --include=src/host-guard.mjs --include=src/access.repository.mjs --include=src/analytics.ingest.mjs --include=src/transactions.mjs --include=src/access.service.mjs --include=src/analytics.schema.mjs --include=src/identity.mjs --include=src/profile-admin.mjs --include=src/profile-cli.mjs --include=src/session-routes.mjs --include=src/sign-in-limiter.mjs --include=src/http-utils.mjs --include=src/model.mjs --include=src/analytics.repository.mjs --include=src/analytics.metrics.mjs --include=src/analytics.query.mjs --include=src/analytics.seed.mjs --include=src/analytics.source.mjs --exclude=src/**/*.test.mjs --reporter=text --check-coverage --lines=90 --statements=90 --functions=90 --branches=90 node --test",
     "lint": "eslint . --max-warnings=0",
-    "format": "prettier --write 'src/**/*.mjs' '.github/workflows/*.yml' 'package.json'",
-    "format:check": "prettier --check 'src/**/*.mjs' '.github/workflows/*.yml' 'package.json'",
-    "check": "node --check src/main.mjs && node --check src/server.mjs && node --check src/api-server.mjs && node --check src/api-routes.mjs && node --check src/http-utils.mjs && node --check src/model.mjs && node --check src/analytics.repository.mjs && node --check src/analytics.metrics.mjs && node --check src/analytics.query.mjs && node --check src/analytics.seed.mjs && node --check src/analytics.source.mjs"
+    "format": "prettier --write \"src/**/*.mjs\" \".github/workflows/*.yml\" \"package.json\"",
+    "format:check": "prettier --check \"src/**/*.mjs\" \".github/workflows/*.yml\" \"package.json\"",
+    "check": "node --check src/main.mjs && node --check src/server.mjs && node --check src/api-server.mjs && node --check src/api-routes.mjs && node --check src/host-guard.mjs && node --check src/access.repository.mjs && node --check src/analytics.ingest.mjs && node --check src/transactions.mjs && node --check src/access.service.mjs && node --check src/analytics.schema.mjs && node --check src/identity.mjs && node --check src/profile-admin.mjs && node --check src/profile-cli.mjs && node --check src/session-routes.mjs && node --check src/sign-in-limiter.mjs && node --check src/profile-create.mjs && node --check src/http-utils.mjs && node --check src/model.mjs && node --check src/analytics.repository.mjs && node --check src/analytics.metrics.mjs && node --check src/analytics.query.mjs && node --check src/analytics.seed.mjs && node --check src/analytics.source.mjs"
   },
   "overrides": {
-    "glob": "14.0.3",
-    "minimatch": "11.0.3"
+    "glob": "14.0.7",
+    "minimatch": "11.0.10"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

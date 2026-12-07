@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isStoreInScope } from './analytics.query.mjs';
 import { SOURCE_STATES } from './analytics.source.mjs';
 
 const CLIENT_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
@@ -40,7 +41,11 @@ function createError(status, code, message) {
   return { status, body: { error: { code, message } } };
 }
 
-export function validateFilters(url, model, repository) {
+/**
+ * Reads and checks the shared report filters. A location outside the caller's scope is reported exactly like a
+ * location that does not exist, so the answer never reveals other locations.
+ */
+export function validateFilters(url, model, { repository, scope }) {
   const selectedRange = model.filters.ranges.find((range) => range.id === url.searchParams.get('range'));
   const daysValue = url.searchParams.get('days');
   const days =
@@ -55,7 +60,8 @@ export function validateFilters(url, model, repository) {
   }
 
   const storeId = url.searchParams.get('storeId');
-  if (storeId && !repository.getStore(storeId)) {
+  const isVisible = storeId && repository.getStore(storeId) && isStoreInScope(scope, storeId);
+  if (storeId && !isVisible) {
     return {
       error: createError(404, 'STORE_NOT_FOUND', model.copy.errors.notFound),
     };
@@ -69,7 +75,7 @@ export function validateFilters(url, model, repository) {
     };
   }
   return {
-    filters: { days, storeId: storeId || null, category: category || null },
+    filters: { days, storeId: storeId || null, category: category || null, access: scope },
   };
 }
 
@@ -186,6 +192,11 @@ export function createCsv(model, stores, products, source) {
 
 function joinCsvRow(row) {
   return row.map(escapeCsvCell).join(',');
+}
+
+export function readBearerToken(headerValue) {
+  const parsed = typeof headerValue === 'string' ? /^Bearer ([^\s]+)$/i.exec(headerValue) : null;
+  return parsed ? parsed[1] : null;
 }
 
 export async function readJsonBody(request, maximumBytes) {
