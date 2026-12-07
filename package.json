@@ -18,8 +18,8 @@
     "check": "node --check src/main.mjs && node --check src/server.mjs && node --check src/api-server.mjs && node --check src/api-routes.mjs && node --check src/host-guard.mjs && node --check src/access.repository.mjs && node --check src/analytics.ingest.mjs && node --check src/transactions.mjs && node --check src/access.service.mjs && node --check src/analytics.schema.mjs && node --check src/identity.mjs && node --check src/profile-admin.mjs && node --check src/profile-cli.mjs && node --check src/session-routes.mjs && node --check src/sign-in-limiter.mjs && node --check src/profile-create.mjs && node --check src/http-utils.mjs && node --check src/model.mjs && node --check src/analytics.repository.mjs && node --check src/analytics.metrics.mjs && node --check src/analytics.query.mjs && node --check src/analytics.seed.mjs && node --check src/analytics.source.mjs"
   },
   "overrides": {
-    "glob": "14.0.3",
-    "minimatch": "11.0.3"
+    "glob": "14.0.7",
+    "minimatch": "11.0.10"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
