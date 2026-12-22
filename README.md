@@ -16,7 +16,7 @@ Health: http://127.0.0.1:5702/api/v1/health. Direct startup stores data under `d
 
 The API reads its seed/content contract from the adjacent frontend at `../retailpulse-frontend/public/retailpulse-model.json`. Clone both repositories as siblings before starting it; this existing file dependency is not a network integration. Backend configuration is read from process environment variables; creating a .env file alone does not load it.
 
-Known release gaps: No authentication or authorization: keep the API loopback-only. The recorded formatting failure in `src/app-version.mjs` remains (the frontend repository records three more).
+Known release gaps: sign-in and location scoping exist (RP-03) but are a local, single-process control; keep the API loopback-only and synthetic. There is no TLS, no external identity provider, no password reset and no multi-process limiter. See [Profiles, sign-in and access (RP-03)](#profiles-sign-in-and-access-rp-03).
 
 ## Install profile and reporting source (RP-01)
 
@@ -34,7 +34,7 @@ Node.js API for the RetailPulse analytics workspace. This repository owns HTTP v
 
 ## Run and Verify
 
-Requires Node.js 22.13 or later. From this repository:
+Requires Node.js 24.15.0 (see `.nvmrc`). From this repository:
 
 ```sh
 npm ci
@@ -61,8 +61,36 @@ formatting, lint, syntax, unit/coverage, and dependency-audit gates.
 The API persists only synthetic records and returns filtered CSV reports. Do
 not connect real point-of-sale data.
 
+## Profiles, sign-in and access (RP-03)
+
+Every route except `GET /health`, `GET /version` and `POST /session` needs a signed-in profile. A profile is an **owner** (all stores; may change alert thresholds and add sample sales; sees stock) or a **manager** (only the stores they are granted; read-only alerts; no ingest; no stock figures).
+
+| Environment variable | Purpose |
+| --- | --- |
+| `PORT` | Listen port (default 5702), always bound to `127.0.0.1`. |
+| `RETAILPULSE_DB_PATH` | SQLite file (default `data/retailpulse.sqlite`); `:memory:` for tests. |
+| `RETAILPULSE_PROFILE` | `empty` (default) or `demo`; see above. |
+| `RETAILPULSE_DEMO_PASSPHRASE` | Demo profile only: seeds the three synthetic profiles `owner-demo`, `manager-harbor` and `manager-market-river` with this passphrase (12 to 128 characters). Ignored in the empty profile. A changed value replaces the hash and revokes those sessions. Read from the environment, never logged. |
+| `RETAILPULSE_ALLOWED_HOSTS` | Extra `Host` header values accepted besides loopback (`127.0.0.1`, `localhost`, `[::1]`), comma separated. Any other Host gets `421 HOST_NOT_ALLOWED` (RP-R2, DNS-rebinding defence). |
+| `RETAILPULSE_E2E_FRONTEND_ORIGIN` | Browser-test origin added to the CORS allowlist. |
+
+**Create a profile on an install that has none** (the passphrase is read from standard input, typed without echo or piped, and is never a command-line argument):
+
+```sh
+npm run profile:create -- --id owner-main --name "Main owner" --role owner
+npm run profile:create -- --id manager-harbor --name "Harbor manager" --role manager --stores store-harbor
+```
+
+With no profile at all, `GET /health` reports `profilesConfigured: false`, `POST /session` answers `503 NO_PROFILES_CONFIGURED`, and the UI shows a "no profiles" screen naming the command. Passphrases are NFKC-normalized and hashed with scrypt (N=2^15, r=8, p=1, 16-byte salt, 32-byte key; about 68 ms per hash or verify on the Node 24.15.0 development machine, measured 2026-12-06). Verification accepts only a bounded cost range, and an unknown profile pays the same hashing cost as a wrong passphrase.
+
+A session is an opaque 32-byte random token (43 characters, base64url). Only its SHA-256 digest is stored. It expires 8 hours after sign-in (absolute) or 30 minutes after its last use (idle). `DELETE /api/v1/session` revokes it. The browser keeps the token in memory only, so a reload signs out. Sign-in is limited to 5 attempts per profile and 30 overall per minute (HTTP 429 with `Retry-After`); the limiter is process-local.
+
+Scoped reads: an ungranted store answers `404`, exactly like a store that does not exist. For a manager, product `stockOnHand` is `null`, `sort=stock` is `400 INVALID_SORT`, and the source cutoff and coverage describe only their stores. Managers get `403 FORBIDDEN` on `PATCH /alerts/:id` and on `POST /sales/ingest`.
+
+Audit: every export, alert change and ingest writes an `activity_events` row with `subject_id`, `scope` (the store IDs the action covered), `reporting_cutoff` and `request_id`. Denials are logged (status and subject) but not stored. Activity events are visible only when their scope is inside the caller's grants; events written before RP-03 have no scope and are owner-only.
+
 ## Security and Limitations
 
-The API applies an explicit local origin allowlist and validates request parameters, but it does not authenticate users or enforce role/resource authorization. Keep it on loopback; add identity, server-side authorization, TLS, and managed credentials before external exposure. Request logs contain safe route/status/timing fields, not request payloads.
+The API applies a local origin allowlist and a Host allowlist, validates request parameters, authenticates profiles, and enforces role and location scope on the server. This is a **local, synthetic-data control**: no TLS, no external identity provider, no password reset or rotation, no account lockout beyond the process-local rate limit, no multi-process session sharing, and the SQLite file is not encrypted. Keep it on loopback. Request logs contain safe route, status, timing, request ID and subject ID fields, never payloads, passphrases or tokens. The API makes no outbound network calls.
 
 Canonical architecture, data ownership, workflows, and deployment boundary: [../docs/architecture.md](docs/architecture.md).

@@ -13,90 +13,36 @@ import {
   isAlertTriggered,
   mapPerformance,
 } from './analytics.metrics.mjs';
-import { getProductConditions, getSalesRows, getSourceActivity } from './analytics.query.mjs';
+import { createAccessRepository } from './access.repository.mjs';
+import { ingestSampleSales } from './analytics.ingest.mjs';
+import { createSchema } from './analytics.schema.mjs';
+import {
+  getLatestSaleAt,
+  getProductConditions,
+  getSalesRows,
+  getSourceActivity,
+  requireScope,
+  storeScopeClause,
+} from './analytics.query.mjs';
 import { seedSales } from './analytics.seed.mjs';
+import { seedDemoProfiles } from './profile-admin.mjs';
+import { runInTransaction as executeTransaction } from './transactions.mjs';
 import { SOURCE_STATES, buildSource, establishProfile } from './analytics.source.mjs';
 
-function executeTransaction(database, work) {
-  database.exec('BEGIN IMMEDIATE');
-  try {
-    const result = work();
-    database.exec('COMMIT');
-    return result;
-  } catch (error) {
-    database.exec('ROLLBACK');
-    throw error;
-  }
+function assertAudit(audit) {
+  const isValid =
+    typeof audit?.subjectId === 'string' &&
+    audit.subjectId !== '' &&
+    Array.isArray(audit.scope) &&
+    typeof audit.requestId === 'string';
+  if (!isValid) throw new Error('Every change and export needs an audit record: subject, scope and request ID.');
 }
 
-export function createAnalyticsRepository({ databasePath, model, profile: requestedProfile }) {
+export function createAnalyticsRepository({ databasePath, model, profile: requestedProfile, demoPassphrase }) {
   const database = new DatabaseSync(databasePath);
-  database.exec(`
-    PRAGMA foreign_keys = ON;
-    PRAGMA journal_mode = WAL;
-    CREATE TABLE IF NOT EXISTS stores (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      city TEXT NOT NULL,
-      region TEXT NOT NULL,
-      format TEXT NOT NULL,
-      square_feet INTEGER NOT NULL CHECK (square_feet > 0),
-      display_order INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS products (
-      id TEXT PRIMARY KEY,
-      sku TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      category TEXT NOT NULL,
-      unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
-      unit_cost_cents INTEGER NOT NULL CHECK (unit_cost_cents >= 0),
-      stock_on_hand INTEGER NOT NULL CHECK (stock_on_hand >= 0),
-      display_order INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS alert_rules (
-      id TEXT PRIMARY KEY,
-      title TEXT NOT NULL,
-      description TEXT NOT NULL,
-      metric_key TEXT NOT NULL,
-      operator TEXT NOT NULL,
-      threshold REAL NOT NULL,
-      unit TEXT NOT NULL,
-      severity TEXT NOT NULL,
-      enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-      display_order INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS app_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS sales_facts (
-      id TEXT PRIMARY KEY,
-      receipt_id TEXT NOT NULL,
-      store_id TEXT NOT NULL REFERENCES stores(id),
-      product_id TEXT NOT NULL REFERENCES products(id),
-      happened_at TEXT NOT NULL,
-      quantity INTEGER NOT NULL CHECK (quantity > 0),
-      unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
-      channel TEXT NOT NULL,
-      UNIQUE (receipt_id, product_id)
-    );
-    CREATE INDEX IF NOT EXISTS sales_facts_time_idx ON sales_facts(happened_at);
-    CREATE INDEX IF NOT EXISTS sales_facts_store_time_idx ON sales_facts(store_id, happened_at);
-    CREATE INDEX IF NOT EXISTS sales_facts_product_time_idx ON sales_facts(product_id, happened_at);
-    CREATE TABLE IF NOT EXISTS ingestion_batches (
-      idempotency_key TEXT PRIMARY KEY,
-      batch_number INTEGER NOT NULL,
-      imported_at TEXT NOT NULL,
-      records_added INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS activity_events (
-      id TEXT PRIMARY KEY,
-      event_name TEXT NOT NULL,
-      occurred_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS activity_events_time_idx ON activity_events(occurred_at);
-  `);
+  createSchema(database);
   const profile = establishProfile(database, requestedProfile);
+  const access = createAccessRepository(database);
 
   const insertStore = database.prepare(`
     INSERT OR IGNORE INTO stores
@@ -156,6 +102,9 @@ export function createAnalyticsRepository({ databasePath, model, profile: reques
       .run('seed_version', String(model.seed.version));
     if (profile === 'demo') seedSales(database, model, new Date());
   });
+  if (profile === 'demo' && demoPassphrase) {
+    seedDemoProfiles({ access, knownStoreIds: getStoreIds(), passphrase: demoPassphrase });
+  }
 
   function getMetrics(filters, range) {
     return aggregateSales(getSalesRows(database, filters, range));
@@ -177,17 +126,11 @@ export function createAnalyticsRepository({ databasePath, model, profile: reques
         ORDER BY display_order`,
       )
       .all(...(filters.category ? [filters.category] : []));
-    const currentGroups = getGroupedPerformance('productId', filters, ranges.current, ranges.previous);
-    const previous = currentGroups.previous;
-    const current = currentGroups.current;
-    const productsWithPerformance = products.map((product) => {
-      const performance = groupedMetric(current, product.id);
-      const previousPerformance = groupedMetric(previous, product.id);
-      return {
-        ...product,
-        ...mapPerformance(performance, previousPerformance),
-      };
-    });
+    const { current, previous } = getGroupedPerformance('productId', filters, ranges.current, ranges.previous);
+    const productsWithPerformance = products.map((product) => ({
+      ...withStockVisibility(product, filters.access),
+      ...mapPerformance(groupedMetric(current, product.id), groupedMetric(previous, product.id)),
+    }));
     const sorters = {
       revenue: (left, right) => right.revenueCents - left.revenueCents,
       units: (left, right) => right.unitsSold - left.unitsSold,
@@ -197,13 +140,29 @@ export function createAnalyticsRepository({ databasePath, model, profile: reques
     return productsWithPerformance.sort(sorters[sortBy] ?? sorters.revenue);
   }
 
+  /** Stock is one global snapshot, not per location, so a scope without stock visibility gets none. */
+  function withStockVisibility(product, scope) {
+    return requireScope(scope).stockVisible ? product : { ...product, stockOnHand: null };
+  }
+
   function getStorePerformance(filters, ranges) {
+    const conditions = [];
+    const values = [];
+    const scope = storeScopeClause(filters.access, 'id');
+    if (scope) {
+      conditions.push(scope.sql);
+      values.push(...scope.values);
+    }
+    if (filters.storeId) {
+      conditions.push('id = ?');
+      values.push(filters.storeId);
+    }
     const stores = database
       .prepare(
         `SELECT id, name, city, region, format, square_feet AS squareFeet
-        FROM stores ${filters.storeId ? 'WHERE id = ?' : ''} ORDER BY display_order`,
+        FROM stores ${conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''} ORDER BY display_order`,
       )
-      .all(...(filters.storeId ? [filters.storeId] : []));
+      .all(...values);
     const groups = getGroupedPerformance('groupId', filters, ranges.current, ranges.previous);
     return stores.map((store) => ({
       ...store,
@@ -289,16 +248,23 @@ export function createAnalyticsRepository({ databasePath, model, profile: reques
     );
   }
 
-  function getProduct(id) {
-    return (
-      database
-        .prepare(
-          `SELECT id, sku, name, category, unit_price_cents AS unitPriceCents,
+  function getProduct(id, scope) {
+    requireScope(scope);
+    const product = database
+      .prepare(
+        `SELECT id, sku, name, category, unit_price_cents AS unitPriceCents,
           unit_cost_cents AS unitCostCents, stock_on_hand AS stockOnHand
         FROM products WHERE id = ?`,
-        )
-        .get(id) ?? null
-    );
+      )
+      .get(id);
+    return product ? withStockVisibility(product, scope) : null;
+  }
+
+  function getStoreIds() {
+    return database
+      .prepare('SELECT id FROM stores ORDER BY display_order')
+      .all()
+      .map((row) => row.id);
   }
 
   function getAlerts(filters, now = new Date()) {
@@ -321,82 +287,80 @@ export function createAnalyticsRepository({ databasePath, model, profile: reques
       });
   }
 
-  function updateAlert(id, changes) {
-    const occurredAt = new Date().toISOString();
+  function updateAlert(id, changes, audit) {
+    assertAudit(audit);
+    const now = new Date();
     return executeTransaction(database, () => {
       const result = database
         .prepare('UPDATE alert_rules SET threshold = ?, enabled = ? WHERE id = ?')
         .run(changes.threshold, Number(changes.enabled), id);
-      if (result.changes > 0) addActivityEvent('alert.updated', occurredAt);
+      if (result.changes > 0) recordAudit({ eventName: 'alert.updated', now, audit });
       return result.changes > 0;
     });
   }
 
-  function addActivityEvent(eventName, occurredAt) {
+  /**
+   * One audit row per export, alert change and ingest: who (subject), what they could see (scope, as store IDs),
+   * the reporting cutoff behind it, and the request ID. The same row feeds the activity list, filtered by scope.
+   */
+  function recordAudit({ eventName, now, audit, reportingCutoff }) {
+    const cutoff =
+      reportingCutoff === undefined
+        ? getLatestSaleAt(database, { access: { storeIds: audit.scope }, now })
+        : reportingCutoff;
     database
-      .prepare('INSERT INTO activity_events (id, event_name, occurred_at) VALUES (?, ?, ?)')
-      .run(randomUUID(), eventName, occurredAt);
-  }
-
-  function ingestSales(idempotencyKey, now = new Date()) {
-    const existing = database
       .prepare(
-        `SELECT batch_number AS batchNumber, imported_at AS importedAt, records_added AS recordsAdded
-        FROM ingestion_batches WHERE idempotency_key = ?`,
+        `INSERT INTO activity_events (id, event_name, occurred_at, subject_id, scope, reporting_cutoff, request_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .get(idempotencyKey);
-    if (existing) return { ...existing, replayed: true };
-
-    const batchNumber = Number(
-      database.prepare('SELECT COALESCE(MAX(batch_number), 0) + 1 AS nextBatch FROM ingestion_batches').get().nextBatch,
-    );
-    const importedAt = now.toISOString();
-    const day = new Date(now);
-    day.setUTCHours(0, 0, 0, 0);
-    const dateKey = formatDay(day);
-    const products = new Map(model.seed.products.map((product) => [product.id, product]));
-    const insertSale = database.prepare(`
-      INSERT INTO sales_facts
-        (id, receipt_id, store_id, product_id, happened_at, quantity, unit_price_cents, channel)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    let recordsAdded = 0;
-    executeTransaction(database, () => {
-      model.seed.patterns.forEach((pattern, index) => {
-        const product = products.get(pattern.productId);
-        if (!product) throw new Error('Configured sales pattern references an unknown product.');
-        const happenedAt = new Date(day);
-        happenedAt.setUTCHours(pattern.hour, index % 60, 0, 0);
-        const result = insertSale.run(
-          `ingest-${batchNumber}-${index}`,
-          `ingest-${dateKey}-${batchNumber}-${index}`,
-          pattern.storeId,
-          pattern.productId,
-          happenedAt.toISOString(),
-          pattern.units,
-          product.unitPriceCents,
-          pattern.channel,
-        );
-        recordsAdded += Number(result.changes);
-      });
-      database
-        .prepare(
-          `INSERT INTO ingestion_batches (idempotency_key, batch_number, imported_at, records_added)
-          VALUES (?, ?, ?, ?)`,
-        )
-        .run(idempotencyKey, batchNumber, importedAt, recordsAdded);
-      addActivityEvent('sales.ingested', importedAt);
-    });
-    return { batchNumber, importedAt, recordsAdded, replayed: false };
+      .run(
+        randomUUID(),
+        eventName,
+        now.toISOString(),
+        audit.subjectId,
+        JSON.stringify(audit.scope),
+        cutoff,
+        audit.requestId,
+      );
   }
 
-  function getActivity(limit) {
+  function recordExport({ audit, reportingCutoff }) {
+    assertAudit(audit);
+    recordAudit({ eventName: 'report.exported', now: new Date(), audit, reportingCutoff });
+  }
+
+  function ingestSales(idempotencyKey, audit, now = new Date()) {
+    assertAudit(audit);
+    return ingestSampleSales({
+      database,
+      model,
+      idempotencyKey,
+      now,
+      recordAuditEvent: () => recordAudit({ eventName: 'sales.ingested', now, audit }),
+    });
+  }
+
+  /** An event is visible when everything it touched lies inside the caller's locations; old events have no scope. */
+  function getActivity(limit, scope) {
+    const { storeIds } = requireScope(scope);
+    if (storeIds === null) {
+      return database
+        .prepare(
+          `SELECT event_name AS eventName, occurred_at AS occurredAt
+          FROM activity_events ORDER BY occurred_at DESC LIMIT ?`,
+        )
+        .all(limit);
+    }
     return database
       .prepare(
-        `SELECT event_name AS eventName, occurred_at AS occurredAt
-        FROM activity_events ORDER BY occurred_at DESC LIMIT ?`,
+        `SELECT event_name AS eventName, occurred_at AS occurredAt FROM activity_events
+        WHERE scope IS NOT NULL AND json_array_length(scope) > 0
+          AND NOT EXISTS (
+            SELECT 1 FROM json_each(activity_events.scope) WHERE value NOT IN (SELECT value FROM json_each(?))
+          )
+        ORDER BY occurred_at DESC LIMIT ?`,
       )
-      .all(limit);
+      .all(JSON.stringify(storeIds), limit);
   }
 
   function close() {
@@ -404,6 +368,7 @@ export function createAnalyticsRepository({ databasePath, model, profile: reques
   }
 
   return {
+    access,
     close,
     getActivity,
     getAlerts,
@@ -413,8 +378,10 @@ export function createAnalyticsRepository({ databasePath, model, profile: reques
     getProducts,
     getProfile: () => profile,
     getStore,
+    getStoreIds,
     getStorePerformance,
     ingestSales,
+    recordExport,
     updateAlert,
   };
 }

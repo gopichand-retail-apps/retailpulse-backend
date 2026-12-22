@@ -5,19 +5,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createApiServer, createCsv, loadModel } from './server.mjs';
+import { DEMO_PROFILES, startTestServer as startSignedInServer } from './testkit.mjs';
 
+const ownerTokens = new Map();
+
+/** Every business route needs a session, so these tests sign in as a synthetic owner and attach the token. */
 async function startTestServer(t, options = {}) {
-  const api = createApiServer({ databasePath: ':memory:', profile: 'demo', ...options });
-  api.server.listen(0, '127.0.0.1');
-  await once(api.server, 'listening');
-  t.after(() => api.close());
-  const address = api.server.address();
-  return `http://127.0.0.1:${address.port}`;
+  const server = await startSignedInServer(t, { ensureOwner: true, ...options });
+  const { token } = await server.signIn(DEMO_PROFILES.owner);
+  ownerTokens.set(new URL(server.baseUrl).origin, token);
+  return server.baseUrl;
+}
+
+function fetchAsOwner(url, init = {}) {
+  const token = ownerTokens.get(new URL(url).origin);
+  const headers = { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...init.headers };
+  return fetch(url, { ...init, headers });
 }
 
 test('health reports the application and its local SQLite storage', async (t) => {
   const baseUrl = await startTestServer(t);
-  const response = await fetch(`${baseUrl}/api/v1/health`);
+  const response = await fetchAsOwner(`${baseUrl}/api/v1/health`);
   const result = await response.json();
 
   assert.equal(response.status, 200);
@@ -28,7 +36,7 @@ test('health reports the application and its local SQLite storage', async (t) =>
 
 test('version reports the backend package release', async (t) => {
   const baseUrl = await startTestServer(t);
-  const response = await fetch(`${baseUrl}/api/v1/version`);
+  const response = await fetchAsOwner(`${baseUrl}/api/v1/version`);
   const result = await response.json();
 
   assert.equal(response.status, 200);
@@ -37,7 +45,7 @@ test('version reports the backend package release', async (t) => {
 
 test('stores are seeded from the public content model', async (t) => {
   const baseUrl = await startTestServer(t);
-  const response = await fetch(`${baseUrl}/api/v1/stores`);
+  const response = await fetchAsOwner(`${baseUrl}/api/v1/stores`);
   const result = await response.json();
   const model = loadModel();
 
@@ -92,7 +100,7 @@ test('CSV export escapes formula-like text without altering numeric fields', () 
 
 test('requests from other browser origins are rejected', async (t) => {
   const baseUrl = await startTestServer(t);
-  const response = await fetch(`${baseUrl}/api/v1/stores`, {
+  const response = await fetchAsOwner(`${baseUrl}/api/v1/stores`, {
     headers: { Origin: 'https://unapproved.example' },
   });
   const result = await response.json();
@@ -108,7 +116,7 @@ test('browser preflights allow alert saves and idempotent sales ingestion', asyn
 
   for (const origin of origins) {
     for (const method of ['PATCH', 'POST']) {
-      const response = await fetch(`${baseUrl}/api/v1/alerts/alert-revenue-drop`, {
+      const response = await fetchAsOwner(`${baseUrl}/api/v1/alerts/alert-revenue-drop`, {
         method: 'OPTIONS',
         headers: {
           Origin: origin,
@@ -131,7 +139,7 @@ test('browser preflights allow alert saves and idempotent sales ingestion', asyn
 test('both local UI hostnames can read the dashboard', async (t) => {
   const baseUrl = await startTestServer(t);
   for (const origin of loadModel().app.allowedOrigins) {
-    const response = await fetch(`${baseUrl}/api/v1/dashboard?days=30`, {
+    const response = await fetchAsOwner(`${baseUrl}/api/v1/dashboard?days=30`, {
       headers: { Origin: origin },
     });
 
@@ -151,7 +159,7 @@ test('local database parent directories are created when needed', async (t) => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  const response = await fetch(`http://127.0.0.1:${api.server.address().port}/api/v1/health`);
+  const response = await fetchAsOwner(`http://127.0.0.1:${api.server.address().port}/api/v1/health`);
 
   assert.equal(response.status, 200);
   assert.equal(existsSync(databasePath), true);
@@ -159,7 +167,7 @@ test('local database parent directories are created when needed', async (t) => {
 
 test('unknown paths use the shared error envelope', async (t) => {
   const baseUrl = await startTestServer(t);
-  const response = await fetch(`${baseUrl}/api/v1/unknown`);
+  const response = await fetchAsOwner(`${baseUrl}/api/v1/unknown`);
   const result = await response.json();
 
   assert.equal(response.status, 404);
@@ -174,47 +182,47 @@ test('validates report filters and serves store and product details', async (t) 
   const storeId = model.seed.stores[0].id;
   const product = model.seed.products[0];
 
-  const invalidRange = await fetch(`${baseUrl}/api/v1/dashboard?days=1`);
+  const invalidRange = await fetchAsOwner(`${baseUrl}/api/v1/dashboard?days=1`);
   assert.equal(invalidRange.status, 400);
   assert.equal((await invalidRange.json()).error.code, 'INVALID_RANGE');
 
-  const missingStoreFilter = await fetch(`${baseUrl}/api/v1/dashboard?storeId=missing-store`);
+  const missingStoreFilter = await fetchAsOwner(`${baseUrl}/api/v1/dashboard?storeId=missing-store`);
   assert.equal(missingStoreFilter.status, 404);
   assert.equal((await missingStoreFilter.json()).error.code, 'STORE_NOT_FOUND');
 
-  const invalidCategory = await fetch(`${baseUrl}/api/v1/dashboard?category=missing-category`);
+  const invalidCategory = await fetchAsOwner(`${baseUrl}/api/v1/dashboard?category=missing-category`);
   assert.equal(invalidCategory.status, 400);
   assert.equal((await invalidCategory.json()).error.code, 'INVALID_CATEGORY');
 
-  const dashboard = await fetch(`${baseUrl}/api/v1/dashboard?days=${days}`);
+  const dashboard = await fetchAsOwner(`${baseUrl}/api/v1/dashboard?days=${days}`);
   assert.equal(dashboard.status, 200);
   assert.equal((await dashboard.json()).data.period.days, days);
 
-  const store = await fetch(`${baseUrl}/api/v1/stores/${encodeURIComponent(storeId)}?days=${days}`);
+  const store = await fetchAsOwner(`${baseUrl}/api/v1/stores/${encodeURIComponent(storeId)}?days=${days}`);
   const storeResult = await store.json();
   assert.equal(store.status, 200);
   assert.equal(storeResult.data.id, storeId);
   assert.ok(Array.isArray(storeResult.data.series));
 
-  const missingStore = await fetch(`${baseUrl}/api/v1/stores/missing-store`);
+  const missingStore = await fetchAsOwner(`${baseUrl}/api/v1/stores/missing-store`);
   assert.equal(missingStore.status, 404);
   assert.equal((await missingStore.json()).error.code, 'STORE_NOT_FOUND');
 
-  const invalidSort = await fetch(`${baseUrl}/api/v1/products?sort=unknown`);
+  const invalidSort = await fetchAsOwner(`${baseUrl}/api/v1/products?sort=unknown`);
   assert.equal(invalidSort.status, 400);
   assert.equal((await invalidSort.json()).error.code, 'INVALID_SORT');
 
-  const products = await fetch(`${baseUrl}/api/v1/products?search=${encodeURIComponent(product.sku)}&sort=name`);
+  const products = await fetchAsOwner(`${baseUrl}/api/v1/products?search=${encodeURIComponent(product.sku)}&sort=name`);
   const productResults = await products.json();
   assert.equal(products.status, 200);
   assert.equal(productResults.data.length, 1);
   assert.equal(productResults.data[0].id, product.id);
 
-  const productDetail = await fetch(`${baseUrl}/api/v1/products/${encodeURIComponent(product.id)}?days=${days}`);
+  const productDetail = await fetchAsOwner(`${baseUrl}/api/v1/products/${encodeURIComponent(product.id)}?days=${days}`);
   assert.equal(productDetail.status, 200);
   assert.equal((await productDetail.json()).data.id, product.id);
 
-  const missingProduct = await fetch(`${baseUrl}/api/v1/products/missing-product`);
+  const missingProduct = await fetchAsOwner(`${baseUrl}/api/v1/products/missing-product`);
   assert.equal(missingProduct.status, 404);
   assert.equal((await missingProduct.json()).error.code, 'PRODUCT_NOT_FOUND');
 });
@@ -228,11 +236,11 @@ test('validates and persists alert updates and handles malformed request bodies'
     Math.max(model.validation.minimumAlertThreshold, 0),
   );
 
-  const alerts = await fetch(`${baseUrl}/api/v1/alerts`);
+  const alerts = await fetchAsOwner(`${baseUrl}/api/v1/alerts`);
   assert.equal(alerts.status, 200);
   assert.ok((await alerts.json()).data.length > 0);
 
-  const updated = await fetch(`${baseUrl}/api/v1/alerts/${alertId}`, {
+  const updated = await fetchAsOwner(`${baseUrl}/api/v1/alerts/${alertId}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ threshold, enabled: false }),
@@ -248,7 +256,7 @@ test('validates and persists alert updates and handles malformed request bodies'
     }),
     '{',
   ]) {
-    const response = await fetch(`${baseUrl}/api/v1/alerts/${alertId}`, {
+    const response = await fetchAsOwner(`${baseUrl}/api/v1/alerts/${alertId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body,
@@ -256,7 +264,7 @@ test('validates and persists alert updates and handles malformed request bodies'
     assert.equal(response.status, 400);
   }
 
-  const missingAlert = await fetch(`${baseUrl}/api/v1/alerts/missing-alert`, {
+  const missingAlert = await fetchAsOwner(`${baseUrl}/api/v1/alerts/missing-alert`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ threshold, enabled: true }),
@@ -268,37 +276,37 @@ test('validates and persists alert updates and handles malformed request bodies'
 test('requires idempotency keys and serves activity and CSV reports', async (t) => {
   const baseUrl = await startTestServer(t);
 
-  const missingKey = await fetch(`${baseUrl}/api/v1/sales/ingest`, {
+  const missingKey = await fetchAsOwner(`${baseUrl}/api/v1/sales/ingest`, {
     method: 'POST',
   });
   assert.equal(missingKey.status, 400);
   assert.equal((await missingKey.json()).error.code, 'IDEMPOTENCY_KEY_REQUIRED');
 
-  const invalidKey = await fetch(`${baseUrl}/api/v1/sales/ingest`, {
+  const invalidKey = await fetchAsOwner(`${baseUrl}/api/v1/sales/ingest`, {
     method: 'POST',
     headers: { 'Idempotency-Key': 'not allowed!' },
   });
   assert.equal(invalidKey.status, 400);
 
-  const firstIngest = await fetch(`${baseUrl}/api/v1/sales/ingest`, {
+  const firstIngest = await fetchAsOwner(`${baseUrl}/api/v1/sales/ingest`, {
     method: 'POST',
     headers: { 'Idempotency-Key': 'retailpulse-test-batch' },
   });
   assert.equal(firstIngest.status, 201);
   assert.equal((await firstIngest.json()).data.replayed, false);
 
-  const replay = await fetch(`${baseUrl}/api/v1/sales/ingest`, {
+  const replay = await fetchAsOwner(`${baseUrl}/api/v1/sales/ingest`, {
     method: 'POST',
     headers: { 'Idempotency-Key': 'retailpulse-test-batch' },
   });
   assert.equal(replay.status, 200);
   assert.equal((await replay.json()).data.replayed, true);
 
-  const activity = await fetch(`${baseUrl}/api/v1/activity`);
+  const activity = await fetchAsOwner(`${baseUrl}/api/v1/activity`);
   assert.equal(activity.status, 200);
   assert.ok((await activity.json()).data.some((event) => event.eventName === 'sales.ingested'));
 
-  const report = await fetch(`${baseUrl}/api/v1/reports/export`);
+  const report = await fetchAsOwner(`${baseUrl}/api/v1/reports/export`);
   assert.equal(report.status, 200);
   assert.match(report.headers.get('content-type'), /text\/csv/);
   assert.match(report.headers.get('content-disposition'), /retailpulse-performance-report\.csv/);
@@ -309,7 +317,7 @@ test('bounds request bodies and returns safe errors for malformed paths', async 
   const model = loadModel();
   const baseUrl = await startTestServer(t);
   const largeBody = JSON.stringify('x'.repeat(model.validation.maximumRequestBytes + 1));
-  const oversized = await fetch(`${baseUrl}/api/v1/alerts/${model.seed.alerts[0].id}`, {
+  const oversized = await fetchAsOwner(`${baseUrl}/api/v1/alerts/${model.seed.alerts[0].id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: largeBody,
@@ -317,7 +325,7 @@ test('bounds request bodies and returns safe errors for malformed paths', async 
   assert.equal(oversized.status, 413);
   assert.equal((await oversized.json()).error.code, 'PAYLOAD_TOO_LARGE');
 
-  const malformedPath = await fetch(`${baseUrl}/api/v1/stores/%`);
+  const malformedPath = await fetchAsOwner(`${baseUrl}/api/v1/stores/%`);
   const result = await malformedPath.json();
   assert.equal(malformedPath.status, 500);
   assert.equal(result.error.code, 'INTERNAL_ERROR');
@@ -327,7 +335,7 @@ test('bounds request bodies and returns safe errors for malformed paths', async 
 
 test('uses valid trace context and security response headers', async (t) => {
   const baseUrl = await startTestServer(t);
-  const response = await fetch(`${baseUrl}/api/v1/health`, {
+  const response = await fetchAsOwner(`${baseUrl}/api/v1/health`, {
     headers: {
       traceparent: '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01',
     },
@@ -340,7 +348,7 @@ test('uses valid trace context and security response headers', async (t) => {
   assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
   assert.equal(response.headers.get('cache-control'), 'no-store');
 
-  const generatedTrace = await fetch(`${baseUrl}/api/v1/health`, {
+  const generatedTrace = await fetchAsOwner(`${baseUrl}/api/v1/health`, {
     headers: { traceparent: 'invalid' },
   });
   assert.match(generatedTrace.headers.get('x-trace-id'), /^[\da-f]{32}$/i);
@@ -356,7 +364,7 @@ test('validates a configured E2E origin before opening the database', async (t) 
 
   process.env[envName] = 'http://localhost:5801';
   const baseUrl = await startTestServer(t);
-  const response = await fetch(`${baseUrl}/api/v1/health`, {
+  const response = await fetchAsOwner(`${baseUrl}/api/v1/health`, {
     headers: { Origin: 'http://localhost:5801' },
   });
   assert.equal(response.status, 200);
@@ -380,39 +388,38 @@ function sourceCsvRow(name, value) {
 }
 
 async function startEmptyInstall(t) {
-  const api = createApiServer({ databasePath: ':memory:' });
-  api.server.listen(0, '127.0.0.1');
-  await once(api.server, 'listening');
-  t.after(() => api.close());
-  return { api, baseUrl: `http://127.0.0.1:${api.server.address().port}` };
+  const server = await startSignedInServer(t, { ensureOwner: true, profile: undefined, demoPassphrase: undefined });
+  const { token } = await server.signIn(DEMO_PROFILES.owner);
+  ownerTokens.set(new URL(server.baseUrl).origin, token);
+  return { api: server.api, baseUrl: server.baseUrl };
 }
 
 test('a fresh API reports an empty install with no sales, no stock numbers and no sample data', async (t) => {
   const { api, baseUrl } = await startEmptyInstall(t);
 
   assert.equal(api.profile, 'empty');
-  const dashboard = (await (await fetch(`${baseUrl}/api/v1/dashboard?days=30`)).json()).data;
+  const dashboard = (await (await fetchAsOwner(`${baseUrl}/api/v1/dashboard?days=30`)).json()).data;
   assert.equal(dashboard.source.state, 'awaiting_first_sale');
   assert.equal(dashboard.source.profile, 'empty');
   assert.equal(dashboard.source.cutoffAt, null);
 
-  const products = (await (await fetch(`${baseUrl}/api/v1/products`)).json()).data;
+  const products = (await (await fetchAsOwner(`${baseUrl}/api/v1/products`)).json()).data;
   assert.ok(products.length > 0);
   assert.ok(products.every((product) => product.stockOnHand === 0));
 
-  const alerts = (await (await fetch(`${baseUrl}/api/v1/alerts`)).json()).data;
+  const alerts = (await (await fetchAsOwner(`${baseUrl}/api/v1/alerts`)).json()).data;
   assert.ok(alerts.every((alert) => alert.triggered === false));
-  assert.deepEqual((await (await fetch(`${baseUrl}/api/v1/activity`)).json()).data, []);
+  assert.deepEqual((await (await fetchAsOwner(`${baseUrl}/api/v1/activity`)).json()).data, []);
 });
 
 test('sample sales are refused on an empty install, after the idempotency key is checked', async (t) => {
   const { baseUrl } = await startEmptyInstall(t);
 
-  const missingKey = await fetch(`${baseUrl}/api/v1/sales/ingest`, { method: 'POST' });
+  const missingKey = await fetchAsOwner(`${baseUrl}/api/v1/sales/ingest`, { method: 'POST' });
   assert.equal(missingKey.status, 400);
   assert.equal((await missingKey.json()).error.code, 'IDEMPOTENCY_KEY_REQUIRED');
 
-  const refused = await fetch(`${baseUrl}/api/v1/sales/ingest`, {
+  const refused = await fetchAsOwner(`${baseUrl}/api/v1/sales/ingest`, {
     method: 'POST',
     headers: { 'Idempotency-Key': 'retailpulse-empty-profile' },
   });
@@ -421,13 +428,13 @@ test('sample sales are refused on an empty install, after the idempotency key is
   assert.equal(body.error.code, 'SAMPLE_SALES_DISABLED');
   assert.equal(body.error.requestId, refused.headers.get('x-request-id'));
 
-  const dashboard = (await (await fetch(`${baseUrl}/api/v1/dashboard`)).json()).data;
+  const dashboard = (await (await fetchAsOwner(`${baseUrl}/api/v1/dashboard`)).json()).data;
   assert.equal(dashboard.source.state, 'awaiting_first_sale');
 });
 
 test('the demo API reports its fixture source as connected and current', async (t) => {
   const baseUrl = await startTestServer(t);
-  const dashboard = (await (await fetch(`${baseUrl}/api/v1/dashboard?days=30`)).json()).data;
+  const dashboard = (await (await fetchAsOwner(`${baseUrl}/api/v1/dashboard?days=30`)).json()).data;
 
   assert.equal(dashboard.source.profile, 'demo');
   assert.equal(dashboard.source.connection, 'fixture');
@@ -437,7 +444,7 @@ test('the demo API reports its fixture source as connected and current', async (
 
 test('the export carries the source state, cutoff and coverage ahead of the sales rows', async (t) => {
   const baseUrl = await startTestServer(t);
-  const rows = (await (await fetch(`${baseUrl}/api/v1/reports/export?days=30`)).text()).split('\r\n');
+  const rows = (await (await fetchAsOwner(`${baseUrl}/api/v1/reports/export?days=30`)).text()).split('\r\n');
 
   assert.equal(rows[0], csvHeaderRow);
   assert.equal(rows[1], sourceCsvRow('Reporting state', 'Up to date'));
@@ -450,7 +457,7 @@ test('the export carries the source state, cutoff and coverage ahead of the sale
 
 test('an awaiting-first-sale export has source rows and no zero-filled sales rows', async (t) => {
   const { baseUrl } = await startEmptyInstall(t);
-  const csv = await (await fetch(`${baseUrl}/api/v1/reports/export?days=7`)).text();
+  const csv = await (await fetchAsOwner(`${baseUrl}/api/v1/reports/export?days=7`)).text();
 
   assert.equal(
     csv,
@@ -502,12 +509,12 @@ test('a well-formed client request ID is echoed and a malformed one is replaced'
   const baseUrl = await startTestServer(t);
   const clientId = 'attempt-4f9c2d1e-0001';
 
-  const echoed = await fetch(`${baseUrl}/api/v1/unknown`, { headers: { 'X-Request-ID': clientId } });
+  const echoed = await fetchAsOwner(`${baseUrl}/api/v1/unknown`, { headers: { 'X-Request-ID': clientId } });
   assert.equal(echoed.headers.get('x-request-id'), clientId);
   assert.equal((await echoed.json()).error.requestId, clientId);
 
   for (const malformed of ['short', 'has spaces in it', 'x'.repeat(129), '<script>alert(1)</script>']) {
-    const replaced = await fetch(`${baseUrl}/api/v1/health`, { headers: { 'X-Request-ID': malformed } });
+    const replaced = await fetchAsOwner(`${baseUrl}/api/v1/health`, { headers: { 'X-Request-ID': malformed } });
     assert.match(replaced.headers.get('x-request-id'), /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/);
   }
 });
@@ -515,7 +522,7 @@ test('a well-formed client request ID is echoed and a malformed one is replaced'
 test('browser preflights allow the per-attempt request ID header', async (t) => {
   const baseUrl = await startTestServer(t);
   const origin = loadModel().app.allowedOrigins[0];
-  const response = await fetch(`${baseUrl}/api/v1/sales/ingest`, {
+  const response = await fetchAsOwner(`${baseUrl}/api/v1/sales/ingest`, {
     method: 'OPTIONS',
     headers: {
       Origin: origin,
